@@ -1893,7 +1893,9 @@ final class WeeklyQuotaBootstrapCacheTests: XCTestCase {
     private func waitForScan(_ store: WeeklyQuotaCalibrationStore, provider: String) {
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
-            if store.scanSucceededForTesting(provider: provider)
+            // In-flight clears after the queued defaults writes have landed.
+            if (store.scanSucceededForTesting(provider: provider)
+                && !store.scanIsInFlightForTesting(provider: provider))
                 || store.scanIsCoolingDownForTesting(provider: provider) { return }
             usleep(20_000)
         }
@@ -1913,6 +1915,67 @@ final class WeeklyQuotaBootstrapCacheTests: XCTestCase {
             usleep(20_000)
         }
         return counter.hasReached(count)
+    }
+
+    // MARK: - Lock vs. defaults notification
+
+    /// The shipped deadlock: a defaults write under the store lock posts
+    /// `didChangeNotification`, which waits for a main-queue observer, while the
+    /// main thread is waiting for that same lock.
+    func testScanPersistenceDoesNotHoldTheLockWhileMainQueueObserversRun() {
+        let resetsAt = t0.addingTimeInterval(604_800)
+        let completed = result(used: 20, dollars: 100, resetsAt: resetsAt, scannedAt: t0)
+        let store = WeeklyQuotaCalibrationStore.makeForTesting(
+            launchedAt: t0,
+            scanRunner: { _, _, _, _, _, _, _, _, _ in completed })
+        assertStoreStaysReadableDuringDefaultsNotification(store) { [root, suite, t0] in
+            store.ensureBootstrap(provider: "codex", root: root!, resetsAt: resetsAt,
+                                  windowMinutes: 10080, usedPercentPoints: 20,
+                                  accountHash: "hash", now: t0, defaults: suite!)
+        }
+    }
+
+    func testObservationPersistenceDoesNotHoldTheLockWhileMainQueueObserversRun() {
+        let store = WeeklyQuotaCalibrationStore.makeForTesting(launchedAt: t0)
+        let scope = WeeklyQuotaCalibrationScope(provider: "codex", accountHash: "hash", sourceFamily: "oauth",
+                                                limitShape: "weekly", priceRevision: 1)
+        assertStoreStaysReadableDuringDefaultsNotification(store) { [suite, t0] in
+            store.observeQuota(provider: "codex", remainingPercent: 90, hasExactPercent: true,
+                               resetAt: t0.addingTimeInterval(604_800), observedAt: t0,
+                               scope: scope, now: t0, defaults: suite!)
+        }
+    }
+
+    /// Runs `write` off the main thread and, while the resulting notification is
+    /// still waiting on the main queue, requires a store read to complete. The
+    /// read runs on a helper thread so a regression fails instead of hanging.
+    private func assertStoreStaysReadableDuringDefaultsNotification(
+        _ store: WeeklyQuotaCalibrationStore,
+        write: @escaping @Sendable () -> Void) {
+        let posting = DispatchSemaphore(value: 0)
+        let read = DispatchSemaphore(value: 0)
+        let delivered = expectation(description: "main-queue observer ran")
+        delivered.assertForOverFulfill = false
+        let center = NotificationCenter.default
+        // Registered first, so it fires before the post blocks on the main queue.
+        let signal = center.addObserver(forName: UserDefaults.didChangeNotification,
+                                        object: suite, queue: nil) { _ in posting.signal() }
+        let main = center.addObserver(forName: UserDefaults.didChangeNotification,
+                                      object: suite, queue: .main) { _ in delivered.fulfill() }
+        defer {
+            center.removeObserver(signal)
+            center.removeObserver(main)
+        }
+
+        DispatchQueue.global().async(execute: write)
+        XCTAssertEqual(posting.wait(timeout: .now() + 5), .success, "nothing was persisted")
+        DispatchQueue.global().async {
+            _ = store.percentPointsPerDollar(provider: "codex", now: Date())
+            read.signal()
+        }
+        XCTAssertEqual(read.wait(timeout: .now() + 5), .success,
+                       "store lock held across a defaults write: deadlocks the main thread")
+        wait(for: [delivered], timeout: 5)
     }
 
     // MARK: - Carry-over slot
