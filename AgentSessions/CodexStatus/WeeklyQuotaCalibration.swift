@@ -877,6 +877,9 @@ final class WeeklyQuotaCalibrationStore: @unchecked Sendable {
     private var ledgers: [String: WeeklyQuotaActivityLedger] = [:]
     private var trackers: [String: WeeklyQuotaCalibrationTracker] = [:]
     private var restored: Set<String> = []
+    /// Defaults writes queued under `lock`, performed after it is released.
+    private var pendingWrites: [(defaults: UserDefaults, key: String, data: Data)] = []
+    private var isFlushingWrites = false
     private var snapshots: [String: [AccountQuotaSnapshot]] = [:]
     private var restoredSnapshotKeys: Set<String> = []
     private var lastSnapshotPersistedAt: [String: Date] = [:]
@@ -1053,6 +1056,25 @@ final class WeeklyQuotaCalibrationStore: @unchecked Sendable {
     /// windows: long enough that an idle fortnight still starts on a real number,
     /// short enough that a quota-regime change cannot be served indefinitely.
     static let carryOverMaximumAge: TimeInterval = 21 * 24 * 60 * 60
+
+    /// `UserDefaults.set` posts `didChangeNotification` synchronously and waits
+    /// for main-queue observers, so it must never run under `lock`: the main
+    /// thread may be blocked on that lock. Writes are queued under it instead and
+    /// drained by one flusher at a time, which keeps an older payload from
+    /// landing after a newer one. Callers must NOT hold `lock`.
+    private func flushPendingWrites() {
+        lock.lock()
+        guard !isFlushingWrites else { lock.unlock(); return }
+        isFlushingWrites = true
+        while !pendingWrites.isEmpty {
+            let write = pendingWrites.removeFirst()
+            lock.unlock()
+            write.defaults.set(write.data, forKey: write.key)
+            lock.lock()
+        }
+        isFlushingWrites = false
+        lock.unlock()
+    }
 
     func ledger(provider: String) -> WeeklyQuotaActivityLedger {
         lock.lock(); defer { lock.unlock() }
@@ -1586,7 +1608,11 @@ final class WeeklyQuotaCalibrationStore: @unchecked Sendable {
                       scope: WeeklyQuotaCalibrationScope,
                       now: Date,
                       defaults: UserDefaults = .standard) -> WeeklyQuotaCalibration? {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer {
+            lock.unlock()
+            flushPendingWrites()
+        }
         let ledger = ledgerLocked(provider: provider)
 
         var tracker = trackers[provider] ?? WeeklyQuotaCalibrationTracker()
@@ -1667,11 +1693,11 @@ final class WeeklyQuotaCalibrationStore: @unchecked Sendable {
         let snapshotPayload = shouldPersistSnapshot
             ? try? JSONEncoder().encode(providerSnapshots)
             : nil
-        // Keep writes ordered under the same lock as the arrays they encode. Two
-        // simultaneous observations must not let an older payload land last.
-        if let payload { defaults.set(payload, forKey: restoreKey) }
+        // Queue under the same lock as the arrays they encode. Two simultaneous
+        // observations must not let an older payload land last.
+        if let payload { pendingWrites.append((defaults, restoreKey, payload)) }
         if let snapshotPayload {
-            defaults.set(snapshotPayload, forKey: snapshotKey)
+            pendingWrites.append((defaults, snapshotKey, snapshotPayload))
             lastSnapshotPersistedAt[snapshotKey] = observedAt
         }
         return accepted
@@ -1875,7 +1901,7 @@ final class WeeklyQuotaCalibrationStore: @unchecked Sendable {
            (bestBootstraps[provider]?.usedPercentPoints ?? 0) <= current.usedPercentPoints {
             bestBootstraps[provider] = current
             if let encoded = try? JSONEncoder().encode(current) {
-                defaults.set(encoded, forKey: bestKey)
+                pendingWrites.append((defaults, bestKey, encoded))
             }
         }
         let generation = scopeGenerations[provider] ?? 0
@@ -1884,6 +1910,7 @@ final class WeeklyQuotaCalibrationStore: @unchecked Sendable {
             ledgerCoverage(provider: provider, since: $0, now: now) != nil
         } ?? false
         lock.unlock()
+        flushPendingWrites()
 
         // Re-scan when the window has moved on enough that the stored ratio is
         // materially less accurate than a fresh one would be.
@@ -2002,13 +2029,14 @@ final class WeeklyQuotaCalibrationStore: @unchecked Sendable {
                 && (self.bestBootstraps[provider]?.usedPercentPoints ?? 0) <= stamped.usedPercentPoints
             if isBest { self.bestBootstraps[provider] = stamped }
             if isBest, let encoded = try? JSONEncoder().encode(stamped) {
-                defaults.set(encoded, forKey: bestKey)
+                self.pendingWrites.append((defaults, bestKey, encoded))
             }
             if canPersistBootstrap,
                let encoded = try? JSONEncoder().encode(stamped) {
-                defaults.set(encoded, forKey: storeKey)
+                self.pendingWrites.append((defaults, storeKey, encoded))
             }
             self.lock.unlock()
+            self.flushPendingWrites()
             CodexWeeklyQuotaBootstrapScanner.debugLog(
                 "BOOTSTRAP STORED provider=\(provider) ppPerDollar=\(result.percentPointsPerDollar ?? -1)")
         }
