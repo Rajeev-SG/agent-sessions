@@ -8,14 +8,32 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26
+    # AS_MACOS_RUNNER is normally unset (hosted). It is set only while an
+    # ephemeral self-hosted runner covers for the hosted pool; fork PRs are
+    # never sent there.
+    runs-on: ${{ vars.AS_MACOS_RUNNER || 'macos-26' }}
+    if: ${{ !vars.AS_MACOS_RUNNER || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@v7
       - name: Select and verify Xcode toolchain
         shell: bash
         run: |
-          sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
-          python3 scripts/check_xcode_version.py
+          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
+            sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
+            python3 scripts/check_xcode_version.py
+            exit 0
+          fi
+          # Self-hosted only: Xcode 26.6 (17F113) is the one accepted deviation
+          # from the pin. No global xcode-select; DEVELOPER_DIR picks the app.
+          expected=$(tr '\n' ' ' < tools/release/ci-xcode-version.txt)
+          actual=$(xcodebuild -version | tr '\n' ' ')
+          echo "expected: $expected"
+          echo "actual:   $actual"
+          if [ "$actual" = "Xcode 26.6 Build version 17F113 " ]; then
+            echo "DEVIATION accepted on the self-hosted runner: Xcode 26.6 (17F113)"
+          else
+            python3 scripts/check_xcode_version.py
+          fi
       - name: Deploy docs drift guard
         shell: bash
         run: scripts/check_deploy_drift.sh
@@ -33,12 +51,18 @@ jobs:
           # Keep this build and the extraction gate in sync with
           # tools/release/deploy qa and docs/release/pre-release-qa.md.
           set -o pipefail
+          extra=()
+          if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+            # Keychain package auth puts a password window on a desktop Mac.
+            extra=(-packageAuthorizationProvider netrc -scmProvider system)
+          fi
           xcodebuild \
             -project AgentSessions.xcodeproj \
             -scheme AgentSessions \
             -configuration Debug \
             -destination 'platform=macOS' \
             -derivedDataPath .deriveddata-localization \
+            ${extra[@]+"${extra[@]}"} \
             CODE_SIGNING_ALLOWED=NO \
             build
       - name: Localization extraction drift
@@ -51,19 +75,47 @@ jobs:
   # which avoids the intermittent nested-code-signature failures described in
   # agents.md → Tests. `clean` is omitted: the runner is already fresh.
   test:
-    runs-on: macos-26
+    # AS_MACOS_RUNNER is normally unset (hosted). It is set only while an
+    # ephemeral self-hosted runner covers for the hosted pool; fork PRs are
+    # never sent there.
+    runs-on: ${{ vars.AS_MACOS_RUNNER || 'macos-26' }}
+    if: ${{ !vars.AS_MACOS_RUNNER || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Select and verify Xcode toolchain
         shell: bash
         run: |
-          sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
-          python3 scripts/check_xcode_version.py
+          if [ "$RUNNER_ENVIRONMENT" != "self-hosted" ]; then
+            sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
+            python3 scripts/check_xcode_version.py
+            exit 0
+          fi
+          # Self-hosted only: Xcode 26.6 (17F113) is the one accepted deviation
+          # from the pin. No global xcode-select; DEVELOPER_DIR picks the app.
+          expected=$(tr '\n' ' ' < tools/release/ci-xcode-version.txt)
+          actual=$(xcodebuild -version | tr '\n' ' ')
+          echo "expected: $expected"
+          echo "actual:   $actual"
+          if [ "$actual" = "Xcode 26.6 Build version 17F113 " ]; then
+            echo "DEVIATION accepted on the self-hosted runner: Xcode 26.6 (17F113)"
+          else
+            python3 scripts/check_xcode_version.py
+          fi
       - name: Test (macOS, no signing)
         shell: bash
         run: |
           set -o pipefail
+          extra=()
+          if [ "$RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+            # The test app sees only the runner's throwaway HOME and keychain,
+            # never the login keychain. en_US matches the hosted image.
+            export TEST_RUNNER_HOME="$HOME" TEST_RUNNER_CFFIXED_USER_HOME="$HOME"
+            if security list-keychains | grep -q login.keychain; then
+              echo "login keychain is visible; refusing to run tests"; exit 1
+            fi
+            extra=(-packageAuthorizationProvider netrc -scmProvider system -testLanguage en -testRegion US)
+          fi
           xcodebuild \
             -project AgentSessions.xcodeproj \
             -scheme AgentSessions \
@@ -71,6 +123,7 @@ jobs:
             -destination 'platform=macOS' \
             -derivedDataPath .deriveddata-tests \
             -parallel-testing-enabled NO \
+            ${extra[@]+"${extra[@]}"} \
             CODE_SIGNING_ALLOWED=NO \
             test
       # agents.md treats the test count as an invariant: green with fewer tests
